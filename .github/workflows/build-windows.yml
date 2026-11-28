@@ -1,0 +1,85 @@
+name: Build OpenJarvis Windows x64
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      UPSTREAM_SHA: fbbdb23c86627c18b859369b19746a9245f1ce0b
+      RUSTFLAGS: "-C target-cpu=x86-64 -C target-feature=-avx,-avx2"
+      CARGO_BUILD_JOBS: "2"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Fetch exact public upstream revision
+        shell: pwsh
+        run: |
+          git init upstream
+          if ($LASTEXITCODE) { throw 'git init failed' }
+          git -C upstream fetch --depth 1 https://github.com/open-jarvis/OpenJarvis.git $env:UPSTREAM_SHA
+          if ($LASTEXITCODE) { throw 'git fetch failed' }
+          git -C upstream checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { throw 'git checkout failed' }
+          if ((git -C upstream rev-parse HEAD) -ne $env:UPSTREAM_SHA) { throw 'Revision mismatch' }
+      - name: Prepare compiler and build tools
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default stable
+          if ($LASTEXITCODE) { throw 'Rust selection failed' }
+          python -m pip install "maturin==1.12.6"
+          if ($LASTEXITCODE) { throw 'Maturin installation failed' }
+          New-Item -ItemType Directory -Force wheelhouse | Out-Null
+      - name: Build Python wheel
+        shell: pwsh
+        run: |
+          python -m pip wheel --no-deps --wheel-dir wheelhouse ./upstream
+          if ($LASTEXITCODE) { throw 'Python wheel build failed' }
+      - name: Build native Rust wheel
+        shell: pwsh
+        run: |
+          maturin build --release --locked --target x86_64-pc-windows-msvc --interpreter (Get-Command python).Source --manifest-path upstream/rust/crates/openjarvis-python/Cargo.toml --out wheelhouse
+          if ($LASTEXITCODE) { throw 'Rust wheel build failed' }
+      - name: Test native import and record hashes
+        shell: pwsh
+        run: |
+          $native = @(Get-ChildItem wheelhouse/openjarvis_rust-*.whl)
+          $base = @(Get-ChildItem wheelhouse/openjarvis-*.whl)
+          if ($native.Count -ne 1 -or $base.Count -ne 1) { throw 'Expected exactly two wheels' }
+          python -m pip install --no-deps $native[0].FullName
+          if ($LASTEXITCODE) { throw 'Native install failed' }
+          python -c "import openjarvis_rust; print('Rust import OK')"
+          if ($LASTEXITCODE) { throw 'Native import failed' }
+          $manifest = foreach ($file in @($base[0], $native[0])) {
+            $parts = $file.Name.Split('-')
+            $name = $parts[0].Replace('_','-')
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$name==$($parts[1]) --hash=sha256:$hash"
+          }
+          $manifest | Set-Content wheelhouse/requirements-upstream.txt -Encoding ascii
+          Copy-Item upstream/LICENSE wheelhouse/LICENSE
+          @(
+            "Upstream commit: $env:UPSTREAM_SHA"
+            "Rust flags: $env:RUSTFLAGS"
+            (python --version)
+            (rustc --version)
+            (maturin --version)
+            "Native import tested on GitHub runner only; Celeron compatibility unverified."
+          ) | Set-Content wheelhouse/BUILD-INFO.txt -Encoding utf8
+      - name: Upload compiled artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openjarvis-windows-cp312
+          path: wheelhouse/
+          if-no-files-found: error
+          retention-days: 7
